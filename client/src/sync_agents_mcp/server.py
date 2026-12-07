@@ -3,7 +3,8 @@
 Roda como processo na máquina de quem conecta e resolve três coisas sozinho:
 
 - escopo: o repositório do cwd define quais projetos a sessão pode tocar (pode
-  ser mais de 1 - as tools recebem `project` opcional pra desambiguar).
+  ser mais de 1 - as tools recebem `project` opcional pra desambiguar). Se o cwd
+  é uma pasta-pai sem `.git`, entram os repositórios que estão dentro dela.
 - identidade: quem assina é a pessoa dona do `SYNC_AGENTS_TOKEN`.
 - ferramenta: sai do `clientInfo` do handshake MCP.
 
@@ -28,7 +29,7 @@ from mcp_types import NotificationParams, ToolAnnotations
 from sync_agents_mcp import canal, git_context
 from sync_agents_mcp.api import Api, ErroApi
 from sync_agents_mcp.enums import EStatusProject, EStatusTask, ETypeMessage, EVisibility
-from sync_agents_mcp.git_context import ContextoRepo, descobrir
+from sync_agents_mcp.git_context import ContextoRepo, descobrir_repos
 
 INSTRUCOES = (
     "SYNC-AGENTS - canal de alinhamento entre pessoas (e as IAs delas) no mesmo "
@@ -42,7 +43,12 @@ INSTRUCOES = (
     "omitir. Com mais de 1, é obrigatório - chamar sem `project` devolve a "
     "lista de candidatos em vez de adivinhar qual. `project` só vale pra "
     "projeto afiliado a este repositório (`link_repo` afilia). Pergunte à pessoa qual "
-    "projeto antes de escolher, nunca decida sozinho.\n\n"
+    "projeto antes de escolher, nunca decida sozinho.\n"
+    "Se o chat foi aberto numa pasta que não é repositório mas tem repositórios "
+    "git dentro dela, todos entram no escopo e `status` lista cada um. "
+    "`create_project`, `link_repo` e `publish_diff` agem sobre um repositório "
+    "específico: com mais de 1 possível pedem `repo=<nome da pasta>` - pergunte "
+    "à pessoa qual, não escolha sozinho.\n\n"
     ""
     "PROJETO NOVO OU SEM ACESSO\n"
     "Se `status` não trouxer nenhum projeto pra este repositório: `list_projects` "
@@ -182,16 +188,18 @@ def _repo_declarado() -> Path | None:
 
 
 class Sessao:
-    """Estado do bridge nesta sessão: repo, projetos afiliados a ele (pode ser
+    """Estado do bridge nesta sessão: repos, projetos afiliados a eles (pode ser
     mais de 1) e cursor de eventos por projeto."""
 
     def __init__(self) -> None:
         # Cwd do chat, ou o caminho declarado quando o cliente não abre projeto.
-        self.repo: ContextoRepo | None = descobrir(_repo_declarado())
+        self.repos: list[ContextoRepo] = descobrir_repos(_repo_declarado())
         self.base_url = os.environ.get("SYNC_AGENTS_URL", "http://127.0.0.1:8787")
         self.token = os.environ.get("SYNC_AGENTS_TOKEN")
         self.api: Api | None = None
         self.projetos: list[dict[str, Any]] | None = None
+        # Repos desta sessão afiliados a cada projeto (slug).
+        self.repos_por_projeto: dict[str, list[ContextoRepo]] = {}
         self.cursores: dict[str, int] = {}
         # Versão do corpo que esta sessão viu por task (`(slug, número)`), pra
         # `update_body` mandar `versao_base` sem depender de a IA lembrar.
@@ -202,13 +210,17 @@ class Sessao:
         if chave is not None and versao is not None:
             self.versoes_corpo[chave] = versao
 
+    @property
+    def repo_unico(self) -> ContextoRepo | None:
+        return self.repos[0] if len(self.repos) == 1 else None
+
     def erro_de_ambiente(self) -> str | None:
-        if self.repo is None:
+        if not self.repos:
             return (
-                "Esta sessão não está dentro de um repositório git com pelo menos 1 commit - "
-                "o canal só existe dentro de um repo. Abra o chat na pasta do projeto, ou "
-                "aponte o repositório em SYNC_AGENTS_REPO (ou `--repo <caminho>`) se o seu "
-                "cliente não abre projeto."
+                "Esta sessão não está dentro de um repositório git com pelo menos 1 commit, "
+                "nem numa pasta que tenha repositórios git diretamente dentro - o canal só "
+                "existe com um repo. Abra o chat na pasta do projeto, ou aponte o repositório "
+                "em SYNC_AGENTS_REPO (ou `--repo <caminho>`) se o seu cliente não abre projeto."
             )
         if not self.token:
             return (
@@ -218,20 +230,67 @@ class Sessao:
         return None
 
     def conectar(self, ctx: Context) -> None:
-        """Resolve os projetos afiliados ao repositório na primeira chamada da
-        sessão."""
+        """Resolve os projetos afiliados aos repositórios na primeira chamada da
+        sessão. Repo sem projeto só é erro se nenhum dos outros tiver."""
         if self.projetos is not None:
             return
-        self.api = Api(self.base_url, self.token, self.repo, _agent_do_cliente(ctx))
-        self.projetos = self.api.request(
-            "POST",
-            "/repos/resolve",
-            {
-                "root_sha": self.repo.root_sha,
-                "name": self.repo.name,
-                "remote": self.repo.remote,
-            },
-        )
+        self.api = Api(self.base_url, self.token, self.repo_unico, _agent_do_cliente(ctx))
+        projetos: dict[str, dict[str, Any]] = {}
+        repos_por_projeto: dict[str, list[ContextoRepo]] = {}
+        sem_projeto: ErroApi | None = None
+        for repo in self.repos:
+            try:
+                achados = self.api.request(
+                    "POST",
+                    "/repos/resolve",
+                    {"root_sha": repo.root_sha, "name": repo.name, "remote": repo.remote},
+                )
+            except ErroApi as erro:
+                if erro.status != 404:
+                    raise
+                sem_projeto = sem_projeto or erro
+                continue
+            for projeto in achados:
+                projetos.setdefault(projeto["slug"], projeto)
+                repos_por_projeto.setdefault(projeto["slug"], []).append(repo)
+        if not projetos and sem_projeto is not None:
+            if len(self.repos) > 1:
+                nomes = ", ".join(r.name for r in self.repos)
+                raise ErroApi(
+                    404,
+                    f"Nenhum projeto afiliado aos repositórios desta pasta ({nomes}). Crie um "
+                    "com `create_project(repo=<nome>)` ou afilie a um projeto existente com "
+                    "`link_repo(project=<slug>, repo=<nome>)`.",
+                )
+            raise sem_projeto
+        self.projetos = list(projetos.values())
+        self.repos_por_projeto = repos_por_projeto
+
+    def api_para(self, slug: str) -> Api:
+        """Api com o carimbo de git do repo do projeto - só quando exatamente 1 repo
+        desta sessão está afiliado a ele; com mais de 1, não há como saber."""
+        afiliados = self.repos_por_projeto.get(slug, [])
+        return self.api.com_repo(afiliados[0] if len(afiliados) == 1 else None)
+
+    def repo_para(self, slug: str, nome: str | None) -> ContextoRepo | dict[str, Any]:
+        """O repo de `nome` (pasta). Sem `nome`, o único afiliado ao projeto `slug`
+        ou o único da sessão; havendo mais de um, devolve o erro pedindo `repo`."""
+        afiliados = self.repos_por_projeto.get(slug, [])
+        if nome is None and len(afiliados) == 1:
+            return afiliados[0]
+        return self.escolher_repo(nome)
+
+    def escolher_repo(self, nome: str | None) -> ContextoRepo | dict[str, Any]:
+        if nome is None and len(self.repos) == 1:
+            return self.repos[0]
+        achado = next((r for r in self.repos if r.name == nome), None)
+        if achado is not None:
+            return achado
+        return {
+            "erro": "Escolha o repositório com repo=<nome da pasta>. Pergunte à pessoa "
+            "qual, não escolha sozinho.",
+            "repos": [r.name for r in self.repos],
+        }
 
     def resolver_slug(self) -> str | dict[str, Any]:
         """Escolhe entre os projetos afiliados ao repositório desta sessão - só
@@ -251,7 +310,7 @@ class Sessao:
         pra tool que recebe `project` explícito e atua nele direto (pedir
         acesso a um projeto cujo repo ainda não foi linkado, por exemplo)."""
         if self.api is None:
-            self.api = Api(self.base_url, self.token, self.repo, _agent_do_cliente(ctx))
+            self.api = Api(self.base_url, self.token, self.repo_unico, _agent_do_cliente(ctx))
         return self.api
 
 
@@ -312,7 +371,7 @@ def _chamar(ctx: Context, project: str | None, acao, exige_afiliado: bool = True
         if project is not None:
             if project not in [p["slug"] for p in SESSAO.projetos]:
                 return {
-                    "erro": f"O projeto '{project}' não está afiliado a este repositório. "
+                    "erro": f"O projeto '{project}' não está afiliado ao repositório desta sessão. "
                     f"Use link_repo(project='{project}') pra afiliar, ou abra o chat "
                     "no repositório dele.",
                     "projetos": [p["slug"] for p in SESSAO.projetos],
@@ -333,7 +392,7 @@ def _chamar(ctx: Context, project: str | None, acao, exige_afiliado: bool = True
             escolhido = next((p for p in SESSAO.projetos if p["slug"] == slug), None)
             if escolhido is not None and escolhido["role"] is None:
                 return {"erro": f"Você ainda não é membro de '{slug}': {_como_entrar(escolhido)}."}
-        api = SESSAO.api
+        api = SESSAO.api_para(slug)
     try:
         resultado = acao(api, slug)
     except ErroApi as erro:
@@ -364,10 +423,22 @@ def _chamar(ctx: Context, project: str | None, acao, exige_afiliado: bool = True
 # ---------- contexto ---------- #
 
 
+def _resumo_do_repo(repo: ContextoRepo) -> dict[str, Any]:
+    branch, commit = git_context.ponto_atual(repo.raiz)
+    return {
+        "repo": repo.name,
+        "branch": branch,
+        "commit": commit,
+        "projetos": [slug for slug, afiliados in SESSAO.repos_por_projeto.items() if repo in afiliados],
+    }
+
+
 @mcp.tool(title="Status da sessão", annotations=LEITURA)
 def status(ctx: Context) -> dict[str, Any]:
     """Onde você está: repositório e os projetos afiliados a ele (pode ser mais
-    de 1 - nesse caso as outras tools pedem `project=<slug>`). `person_id` é o seu
+    de 1 - nesse caso as outras tools pedem `project=<slug>`). Numa pasta-pai com
+    vários repositórios, `repos` lista cada um com os projetos afiliados a ele
+    (lista vazia = repo ainda sem projeto, `link_repo` afilia). `person_id` é o seu
     id, o mesmo que `owner_id` aceita em `create_task`/`update_task`."""
     problema = SESSAO.erro_de_ambiente()
     if problema:
@@ -377,11 +448,13 @@ def status(ctx: Context) -> dict[str, Any]:
         eu = SESSAO.api.request("GET", "/me")
     except ErroApi as erro:
         return {"erro": erro.detalhe, "status": erro.status}
-    branch, commit = git_context.ponto_atual(SESSAO.repo.raiz)
+    if SESSAO.repo_unico is not None:
+        branch, commit = git_context.ponto_atual(SESSAO.repo_unico.raiz)
+        onde = {"repo": SESSAO.repo_unico.name, "branch": branch, "commit": commit}
+    else:
+        onde = {"repos": [_resumo_do_repo(repo) for repo in SESSAO.repos]}
     return {
-        "repo": SESSAO.repo.name,
-        "branch": branch,
-        "commit": commit,
+        **onde,
         "assino_como": eu["alias"],
         "person_id": eu["id"],
         "agent": _agent_do_cliente(ctx),
@@ -413,11 +486,16 @@ def list_projects(ctx: Context) -> dict[str, Any]:
 
 @mcp.tool(title="Criar projeto", annotations=ESCRITA)
 def create_project(
-    ctx: Context, name: str, visibility: EVisibility, description: str | None = None
+    ctx: Context,
+    name: str,
+    visibility: EVisibility,
+    description: str | None = None,
+    repo: str | None = None,
 ) -> dict[str, Any]:
     """Cria um projeto novo e afilia o repositório desta sessão a ele. Funciona
     mesmo se este repositório já tiver projeto(s) afiliado(s) - soma mais um,
-    não substitui.
+    não substitui. Com mais de 1 repositório na sessão (pasta-pai), `repo` é o
+    nome da pasta do repositório a afiliar; os outros entram depois com `link_repo`.
 
     SEMPRE pergunte à pessoa se o projeto deve ser `public` (qualquer um vê e
     entra sozinho com `join_project`) ou `private` (entra quem um owner aceitar)
@@ -425,6 +503,9 @@ def create_project(
     problema = SESSAO.erro_de_ambiente()
     if problema:
         return {"erro": problema}
+    escolhido = SESSAO.escolher_repo(repo)
+    if isinstance(escolhido, dict):
+        return escolhido
     try:
         projeto = SESSAO.api_avulsa(ctx).request(
             "POST",
@@ -434,9 +515,9 @@ def create_project(
                 "description": description,
                 "visibility": visibility.value,
                 "repo": {
-                    "root_sha": SESSAO.repo.root_sha,
-                    "name": SESSAO.repo.name,
-                    "remote": SESSAO.repo.remote,
+                    "root_sha": escolhido.root_sha,
+                    "name": escolhido.name,
+                    "remote": escolhido.remote,
                 },
             },
         )
@@ -732,6 +813,7 @@ def publish_diff(
     resumo: str | None = None,
     pedir_revisao: bool = False,
     project: str | None = None,
+    repo: str | None = None,
 ) -> dict[str, Any]:
     """Publica na task o que você mudou no código: arquivos tocados e o patch,
     entre `base` e o commit atual do repositório. O diff é calculado aqui.
@@ -740,11 +822,17 @@ def publish_diff(
     nenhum, o ponto em que a branch atual saiu da principal.
     `pedir_revisao=True` registra também uma pergunta na task, então o diff
     aparece nas perguntas em aberto do relatório até alguém responder.
+    Com mais de 1 repositório possível (pasta-pai), `repo` é o nome da pasta de
+    onde sai o diff.
     """
 
     def acao(api: Api, slug: str) -> Any:
+        escolhido = SESSAO.repo_para(slug, repo)
+        if isinstance(escolhido, dict):
+            return escolhido
+        api = api.com_repo(escolhido)
         partida = base or _base_do_ultimo_diff(api, slug, code) or git_context.base_padrao(
-            SESSAO.repo.raiz
+            escolhido.raiz
         )
         if not partida:
             return {
@@ -753,7 +841,7 @@ def publish_diff(
                     "do commit a partir do qual você quer o diff."
                 )
             }
-        arquivos = git_context.arquivos_alterados(SESSAO.repo.raiz, partida)
+        arquivos = git_context.arquivos_alterados(escolhido.raiz, partida)
         if arquivos is None:
             return {
                 "erro": (
@@ -767,7 +855,7 @@ def publish_diff(
             {
                 "base_sha": partida,
                 "arquivos": arquivos,
-                "patch": git_context.patch(SESSAO.repo.raiz, partida),
+                "patch": git_context.patch(escolhido.raiz, partida),
                 "resumo": resumo,
                 "pedir_revisao": pedir_revisao,
             },
@@ -994,26 +1082,30 @@ def reject_request(ctx: Context, request_id: int, project: str | None = None) ->
 
 
 @mcp.tool(title="Vincular repositório", annotations=ESCRITA_IDEMPOTENTE)
-def link_repo(ctx: Context, project: str) -> dict[str, Any]:
+def link_repo(ctx: Context, project: str, repo: str | None = None) -> dict[str, Any]:
     """Aponta o repositório desta sessão pro projeto `project` (slug) - use
     quando este repositório ainda não está afiliado a ele (frontend/backend em
     repos separados do mesmo trabalho, ou mais um repo pro mesmo projeto).
     `project` é obrigatório aqui - não há como inferir, é justamente o vínculo
-    que ainda não existe.
+    que ainda não existe. Com mais de 1 repositório na sessão (pasta-pai), `repo`
+    é o nome da pasta do repositório a afiliar.
 
     Só quem já é membro consegue linkar: entre antes com `join_project`
     (`public`) ou `request_access` (`private`)."""
     problema = SESSAO.erro_de_ambiente()
     if problema:
         return {"erro": problema}
+    escolhido = SESSAO.escolher_repo(repo)
+    if isinstance(escolhido, dict):
+        return escolhido
     try:
         resultado = SESSAO.api_avulsa(ctx).request(
             "POST",
             f"/projetos/{project}/repos",
             {
-                "root_sha": SESSAO.repo.root_sha,
-                "name": SESSAO.repo.name,
-                "remote": SESSAO.repo.remote,
+                "root_sha": escolhido.root_sha,
+                "name": escolhido.name,
+                "remote": escolhido.remote,
             },
         )
     except ErroApi as erro:

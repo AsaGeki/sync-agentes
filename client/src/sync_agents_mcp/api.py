@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 import uuid
@@ -26,12 +27,19 @@ class ErroApi(RuntimeError):
 
 
 class Api:
-    def __init__(self, base_url: str, token: str, repo: ContextoRepo, agent: str) -> None:
+    def __init__(self, base_url: str, token: str, repo: ContextoRepo | None, agent: str) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
+        # None quando a sessão tem mais de 1 repo e nenhum foi escolhido: sem carimbo de git.
         self.repo = repo
         self.agent = agent
         self.http = httpx.Client(base_url=self.base_url, timeout=30)
+
+    def com_repo(self, repo: ContextoRepo | None) -> Api:
+        # Mesma conexão e token; só muda de qual repo sai o carimbo de git.
+        outra = copy.copy(self)
+        outra.repo = repo
+        return outra
 
     def _headers(self, operation_id: str | None) -> dict[str, str]:
         cabecalhos = {
@@ -39,12 +47,13 @@ class Api:
             "Content-Type": "application/json",
             "X-Agent": self.agent,
         }
-        # Escrita carimba o ponto do git de agora, não o do início da sessão.
-        branch, commit = (
-            ponto_atual(self.repo.raiz)
-            if operation_id
-            else (self.repo.branch, self.repo.commit_sha)
-        )
+        if self.repo is None:
+            branch, commit = None, None
+        elif operation_id:
+            # Escrita carimba o ponto do git de agora, não o do início da sessão.
+            branch, commit = ponto_atual(self.repo.raiz)
+        else:
+            branch, commit = self.repo.branch, self.repo.commit_sha
         if branch:
             cabecalhos["X-Git-Branch"] = branch
         if commit:

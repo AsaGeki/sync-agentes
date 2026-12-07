@@ -110,3 +110,17 @@ def descobrir(cwd: Path | None = None) -> ContextoRepo | None:
         email=_git("config", "user.email", cwd=cwd),
         user_name=_git("config", "user.name", cwd=cwd),
     )
+
+
+def descobrir_repos(pasta: Path | None = None) -> list[ContextoRepo]:
+    """O repositório de `pasta` ou, quando ela não é um repo, os repositórios que
+    estão diretamente dentro dela (uma pasta-pai com backend e frontend, por exemplo)."""
+    pasta = pasta or Path.cwd()
+    repo = descobrir(pasta)
+    if repo is not None:
+        return [repo]
+    try:
+        filhas = sorted(filha for filha in pasta.iterdir() if (filha / ".git").exists())
+    except OSError:
+        return []
+    return [repo for repo in map(descobrir, filhas) if repo is not None]

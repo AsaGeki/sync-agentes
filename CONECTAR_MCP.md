@@ -106,6 +106,8 @@ projetos:     [{ slug: loja-api, papel: owner, visibility: public }]
 
 Se voltou isso, acabou — está conectado. `projetos` normalmente tem 1 item; se tiver mais de 1, as outras tools vão pedir `project=<slug>` pra saber qual usar.
 
+**Abriu o chat numa pasta-pai, com vários repositórios dentro** (um `backend` e um `frontend` lado a lado, sem `.git` na pasta de cima)? Todos os repositórios dentro dela entram no escopo, e `status` lista cada um com os projetos afiliados (`projetos: []` é um repo ainda sem projeto). As tools que agem sobre um repositório específico (`create_project`, `link_repo`, `publish_diff`) pedem `repo=<nome da pasta>` quando há mais de um possível. Só vale pra repositórios diretamente dentro da pasta, um nível.
+
 **Primeira vez neste repositório?** `status` volta dizendo que não há projeto afiliado - não é erro, é esperado. Peça pra IA criar:
 
 > Cria um projeto pra este repositório.

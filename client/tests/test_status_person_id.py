@@ -22,7 +22,7 @@ class ApiFalsa:
 class SessaoFalsa:
     def __init__(self, api):
         self.api = api
-        self.repo = SimpleNamespace(name="loja-api", raiz="/x")
+        self.repo_unico = SimpleNamespace(name="loja-api", raiz="/x")
         self.projetos = [
             {"slug": "loja-api", "name": "Loja", "visibility": "public", "role": "owner"}
         ]

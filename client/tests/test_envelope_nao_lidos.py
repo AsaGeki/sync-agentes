@@ -35,6 +35,9 @@ class SessaoFalsa:
     def api_avulsa(self, ctx):
         return self.api
 
+    def api_para(self, slug):
+        return self.api
+
 
 def _chamar(monkeypatch, aviso=None, erro=None):
     api = ApiFalsa(aviso, erro)
