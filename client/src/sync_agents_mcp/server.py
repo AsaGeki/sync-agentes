@@ -19,12 +19,14 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import anyio
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import Context, ListRoots, MCPServer, Resolve
 from mcp.server.stdio import stdio_server
-from mcp_types import NotificationParams, ToolAnnotations
+from mcp_types import ListRootsResult, NotificationParams, ToolAnnotations
 
 from sync_agents_mcp import canal, git_context
 from sync_agents_mcp.api import Api, ErroApi
@@ -204,6 +206,19 @@ class Sessao:
         # Versão do corpo que esta sessão viu por task (`(slug, número)`), pra
         # `update_body` mandar `versao_base` sem depender de a IA lembrar.
         self.versoes_corpo: dict[tuple[str, int], int] = {}
+
+    def acompanhar_pasta(self, raizes: ListRootsResult) -> None:
+        """O cwd do processo não muda quando o cliente troca de pasta: refaz o
+        escopo na pasta que o cliente informa agora."""
+        uris = [str(raiz.uri) for raiz in raizes.roots if str(raiz.uri).startswith("file:")]
+        pastas = [Path(url2pathname(urlparse(uri).path)) for uri in uris]
+        repos = {repo.raiz: repo for pasta in pastas for repo in descobrir_repos(pasta)}
+        if list(repos) == [repo.raiz for repo in self.repos]:
+            return
+        self.repos = list(repos.values())
+        self.projetos = None
+        self.repos_por_projeto = {}
+        self.api = None
 
     def lembrar_versao(self, slug: str, code: str, versao: int | None) -> None:
         chave = _chave_task(slug, code)
@@ -433,13 +448,23 @@ def _resumo_do_repo(repo: ContextoRepo) -> dict[str, Any]:
     }
 
 
+def _pedir_raizes(ctx: Context) -> ListRoots | None:
+    # Só pergunta ao cliente que declarou `roots`, e nunca quando o repo veio fixado por --repo/env.
+    if _repo_declarado() is not None or ctx.session.client_params.capabilities.roots is None:
+        return None
+    return ListRoots()
+
+
 @mcp.tool(title="Status da sessão", annotations=LEITURA)
-def status(ctx: Context) -> dict[str, Any]:
+def status(ctx: Context, raizes: Annotated[ListRootsResult | None, Resolve(_pedir_raizes)] = None) -> dict[str, Any]:
     """Onde você está: repositório e os projetos afiliados a ele (pode ser mais
     de 1 - nesse caso as outras tools pedem `project=<slug>`). Numa pasta-pai com
     vários repositórios, `repos` lista cada um com os projetos afiliados a ele
     (lista vazia = repo ainda sem projeto, `link_repo` afilia). `person_id` é o seu
-    id, o mesmo que `owner_id` aceita em `create_task`/`update_task`."""
+    id, o mesmo que `owner_id` aceita em `create_task`/`update_task`. Se a sessão
+    mudou de pasta depois de aberta, chame de novo: o escopo é relido da pasta atual."""
+    if raizes is not None:
+        SESSAO.acompanhar_pasta(raizes)
     problema = SESSAO.erro_de_ambiente()
     if problema:
         return {"erro": problema}
@@ -479,7 +504,7 @@ def list_projects(ctx: Context) -> dict[str, Any]:
     if problema:
         return {"erro": problema}
     try:
-        return SESSAO.api_avulsa(ctx).request("GET", "/projetos")
+        return {"resultado": SESSAO.api_avulsa(ctx).request("GET", "/projetos")}
     except ErroApi as erro:
         return {"erro": erro.detalhe, "status": erro.status}
 

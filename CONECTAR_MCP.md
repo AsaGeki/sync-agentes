@@ -108,6 +108,8 @@ Se voltou isso, acabou — está conectado. `projetos` normalmente tem 1 item; s
 
 **Abriu o chat numa pasta-pai, com vários repositórios dentro** (um `backend` e um `frontend` lado a lado, sem `.git` na pasta de cima)? Todos os repositórios dentro dela entram no escopo, e `status` lista cada um com os projetos afiliados (`projetos: []` é um repo ainda sem projeto). As tools que agem sobre um repositório específico (`create_project`, `link_repo`, `publish_diff`) pedem `repo=<nome da pasta>` quando há mais de um possível. Só vale pra repositórios diretamente dentro da pasta, um nível.
 
+Mudou a sessão de pasta depois de aberta? Chame `status` de novo: o bridge relê a pasta atual do cliente (Claude Code) e refaz o escopo. Clientes que não informam a pasta, como o Codex, exigem abrir a sessão direto na pasta certa.
+
 **Primeira vez neste repositório?** `status` volta dizendo que não há projeto afiliado - não é erro, é esperado. Peça pra IA criar:
 
 > Cria um projeto pra este repositório.
