@@ -936,7 +936,7 @@ wheels = [
 
 [[package]]
 name = "sync-agents-mcp"
-version = "0.6.0"
+version = "0.6.1"
 source = { editable = "client" }
 dependencies = [
     { name = "httpx" },
