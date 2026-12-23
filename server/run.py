@@ -1,3 +1,5 @@
+import sys
+
 import uvicorn
 
 from src.main import app
@@ -12,7 +14,11 @@ def main() -> None:
         print("AVISO: exposto na rede. Firewall e escopo de acesso são sua responsabilidade.")
     # SSE mantém conexão aberta esperando push do servidor - sem teto, o
     # shutdown gracioso do uvicorn espera essas conexões fecharem pra sempre.
-    uvicorn.run(app, host=HOST, port=PORT, log_level="info", timeout_graceful_shutdown=5)
+    # No Windows, o Proactor fecha o socket de escuta quando um accept falha (WinError 64).
+    loop = "asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto"
+    uvicorn.run(
+        app, host=HOST, port=PORT, log_level="info", timeout_graceful_shutdown=5, loop=loop
+    )
 
 
 if __name__ == "__main__":
